@@ -4,8 +4,8 @@
 //! before anything runs as root.
 
 use crate::net::{
-    ClientUid, DhGroup, Host, IfName, Ipv4Net, Keepalive, LocalId, Mtu, Port, Proposal, Secret,
-    Username,
+    ClientUid, DhGroup, DnsName, DpdDelay, Host, IfName, Ipv4Net, Keepalive, LocalId, Mtu, Port,
+    Proposal, RekeyTime, Secret, Username,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -73,12 +73,20 @@ pub struct BackendRequest {
     pub dh_groups: Vec1<DhGroup>,
     pub ike_proposals: Vec1<Proposal>,
     pub esp_proposals: Vec1<Proposal>,
+    pub esp_pfs_group: Option<DhGroup>,
     pub natt_keepalive: Keepalive,
+    pub dpd_delay: DpdDelay,
+    pub ike_rekey_time: Option<RekeyTime>,
+    pub esp_rekey_time: Option<RekeyTime>,
+    pub mobike: bool,
+    pub fragmentation: bool,
     pub ifname: IfName,
     pub mtu: Mtu,
     pub routes: Routes,
     pub block_ipv6: bool,
     pub set_dns: bool,
+    /// split DNS: route only these domains to the VPN; empty = all queries
+    pub dns_domains: Vec<DnsName>,
     pub verbose: bool,
 }
 
@@ -150,12 +158,19 @@ mod tests {
             dh_groups: vec1![DhGroup::Ecp384],
             ike_proposals: vec1!["aes128-sha1".parse().unwrap()],
             esp_proposals: vec1!["aes128-sha1".parse().unwrap()],
+            esp_pfs_group: None,
             natt_keepalive: Keepalive::try_from(20).unwrap(),
+            dpd_delay: DpdDelay::try_from(30).unwrap(),
+            ike_rekey_time: None,
+            esp_rekey_time: Some(RekeyTime::try_from(3600).unwrap()),
+            mobike: true,
+            fragmentation: true,
             ifname: "archway0".parse().unwrap(),
             mtu: Mtu::try_from(1400).unwrap(),
             routes: Routes::Custom(vec1!["10.0.0.0/8".parse().unwrap()]),
             block_ipv6: true,
             set_dns: true,
+            dns_domains: vec!["corp.example.com".parse().unwrap()],
             verbose: false,
         }
     }
@@ -181,6 +196,9 @@ mod tests {
         assert!(rejected(&|v| v["esp_proposals"] = json!([])));
         assert!(rejected(&|v| v["dh_groups"] = json!([])));
         assert!(rejected(&|v| v["routes"] = json!({"Custom": []})));
+        assert!(rejected(&|v| v["dpd_delay"] = json!(1)));
+        assert!(rejected(&|v| v["ike_rekey_time"] = json!(10)));
+        assert!(rejected(&|v| v["dns_domains"] = json!(["bad domain;"])));
         assert!(
             rejected(&|v| v["auth"] = json!({"Eap": {"secret": "tok"}})),
             "a secret without an identity"

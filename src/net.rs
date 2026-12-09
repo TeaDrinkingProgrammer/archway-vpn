@@ -104,6 +104,12 @@ fn quoted(s: &str) -> String {
 #[serde(try_from = "String", into = "String")]
 pub struct DnsName(String);
 
+impl DnsName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl FromStr for DnsName {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
@@ -189,47 +195,55 @@ impl FromStr for Port {
     }
 }
 
-/// A `u16` limited to `$min..=$max`; `$what` starts the error sentence.
-macro_rules! ranged_u16 {
-    ($(#[$doc:meta])* $t:ident, $min:literal, $max:literal, $what:literal) => {
+/// A `$int` (`$ser` is its name as a string, for serde) limited to `$min..=$max`; `$what` starts the error sentence.
+macro_rules! ranged {
+    ($(#[$doc:meta])* $int:ident, $ser:literal, $t:ident, $min:literal, $max:literal, $what:literal) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(try_from = "u16", into = "u16")]
-        pub struct $t(u16);
+        #[serde(try_from = $ser, into = $ser)]
+        pub struct $t($int);
 
         impl $t {
-            pub const RANGE: std::ops::RangeInclusive<u16> = $min..=$max;
-            pub fn get(self) -> u16 {
+            pub const RANGE: std::ops::RangeInclusive<$int> = $min..=$max;
+            pub fn get(self) -> $int {
                 self.0
             }
         }
 
-        impl TryFrom<u16> for $t {
+        impl TryFrom<$int> for $t {
             type Error = String;
-            fn try_from(v: u16) -> Result<Self, String> {
+            fn try_from(v: $int) -> Result<Self, String> {
                 if Self::RANGE.contains(&v) { Ok(Self(v)) } else { Err(format!("{} must be {} to {}.", $what, $min, $max)) }
             }
         }
 
-        impl From<$t> for u16 {
-            fn from(v: $t) -> u16 {
+        impl From<$t> for $int {
+            fn from(v: $t) -> $int {
                 v.0
             }
         }
     };
 }
 
-ranged_u16!(
+ranged!(
     /// Interface MTU, 576-1500.
-    Mtu, 576, 1500, "MTU"
+    u16, "u16", Mtu, 576, 1500, "MTU"
 );
-ranged_u16!(
+ranged!(
     /// NAT-T keepalive interval in seconds, 5-300.
-    Keepalive, 5, 300, "The NAT-T keepalive"
+    u16, "u16", Keepalive, 5, 300, "The NAT-T keepalive"
 );
-ranged_u16!(
+ranged!(
+    /// IKE dead peer detection interval in seconds, 5-3600.
+    u16, "u16", DpdDelay, 5, 3600, "The dead peer detection interval"
+);
+ranged!(
+    /// IKE or CHILD SA rekey interval in seconds, 300-86400.
+    u32, "u32", RekeyTime, 300, 86400, "The rekey time"
+);
+ranged!(
     /// How long the SSO login may take, in seconds, 30-3600.
-    LoginTimeout, 30, 3600, "The login timeout"
+    u16, "u16", LoginTimeout, 30, 3600, "The login timeout"
 );
 
 /// A PSK, token or password: never empty, printed as `<redacted>` by `Debug`, and wiped from memory when dropped.
@@ -293,10 +307,11 @@ pub enum Hash {
     Sha512,
 }
 
-/// Diffie-Hellman groups we offer (MODP2048, ECP256/384/521).
+/// Diffie-Hellman groups we offer (MODP1536/2048, ECP256/384/521).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub enum DhGroup {
+    Modp1536,
     Modp2048,
     Ecp256,
     Ecp384,
@@ -309,13 +324,14 @@ impl TryFrom<u16> for DhGroup {
         DhGroup::ALL
             .into_iter()
             .find(|d| u16::from(*d) == g)
-            .ok_or_else(|| format!("DH group {g} is not supported. Use 14, 19, 20 or 21."))
+            .ok_or_else(|| format!("DH group {g} is not supported. Use 5, 14, 19, 20 or 21."))
     }
 }
 
 impl From<DhGroup> for u16 {
     fn from(g: DhGroup) -> u16 {
         match g {
+            DhGroup::Modp1536 => 5,
             DhGroup::Modp2048 => 14,
             DhGroup::Ecp256 => 19,
             DhGroup::Ecp384 => 20,
@@ -349,9 +365,16 @@ impl Hash {
 
 impl DhGroup {
     /// In group-number order, as the UI shows them.
-    pub const ALL: [DhGroup; 4] = [Self::Modp2048, Self::Ecp256, Self::Ecp384, Self::Ecp521];
+    pub const ALL: [DhGroup; 5] = [
+        Self::Modp1536,
+        Self::Modp2048,
+        Self::Ecp256,
+        Self::Ecp384,
+        Self::Ecp521,
+    ];
     fn swan(self) -> &'static str {
         match self {
+            Self::Modp1536 => "modp1536",
             Self::Modp2048 => "modp2048",
             Self::Ecp256 => "ecp256",
             Self::Ecp384 => "ecp384",
@@ -450,6 +473,7 @@ pub fn ike_proposals(props: &Vec1<Proposal>, groups: &Vec1<DhGroup>) -> Vec<Stri
         DhGroup::Ecp521,
         DhGroup::Ecp256,
         DhGroup::Modp2048,
+        DhGroup::Modp1536,
     ];
     let g: Vec<&str> = order
         .iter()
@@ -462,9 +486,16 @@ pub fn ike_proposals(props: &Vec1<Proposal>, groups: &Vec1<DhGroup>) -> Vec<Stri
         .collect()
 }
 
-/// strongSwan ESP proposals: one per Phase 2 proposal.
-pub fn esp_proposals(props: &Vec1<Proposal>) -> Vec<String> {
-    props.iter().map(ToString::to_string).collect()
+/// strongSwan ESP proposals: one per Phase 2 proposal, with the PFS group appended when set (needed for the
+/// CHILD_SA rekey to carry a KE payload).
+pub fn esp_proposals(props: &Vec1<Proposal>, pfs: Option<DhGroup>) -> Vec<String> {
+    props
+        .iter()
+        .map(|p| match pfs {
+            Some(g) => format!("{p}-{}", g.swan()),
+            None => p.to_string(),
+        })
+        .collect()
 }
 
 /// The FortiClient installation UID: 32 hex characters, sent with the SSO login and used as the EAP identity, so it
@@ -1030,6 +1061,11 @@ mod tests {
         );
         assert_eq!(u16::from(Keepalive::try_from(20).unwrap()), 20);
         assert_eq!(
+            DpdDelay::try_from(4).unwrap_err(),
+            "The dead peer detection interval must be 5 to 3600."
+        );
+        assert!(RekeyTime::try_from(299).is_err() && RekeyTime::try_from(86400).is_ok());
+        assert_eq!(
             serde_json::from_str::<Mtu>("9000").unwrap_err().to_string(),
             "MTU must be 576 to 1500."
         );
@@ -1095,7 +1131,7 @@ mod tests {
             "MD5".parse::<Hash>().unwrap_err(),
             "Unsupported hash \"MD5\"."
         );
-        assert_eq!(DhGroup::ALL.map(u16::from), [14, 19, 20, 21]);
+        assert_eq!(DhGroup::ALL.map(u16::from), [5, 14, 19, 20, 21]);
         assert_eq!(DhGroup::Ecp521.to_string(), "21");
     }
 
@@ -1216,8 +1252,13 @@ mod tests {
                 "aes256-sha256-ecp384-modp2048"
             ]
         );
-        assert_eq!(esp_proposals(&p), ["aes128-sha1", "aes256-sha256"]);
-        assert!(DhGroup::try_from(5).is_err());
+        assert_eq!(esp_proposals(&p, None), ["aes128-sha1", "aes256-sha256"]);
+        assert_eq!(
+            esp_proposals(&p, Some(DhGroup::Modp1536)),
+            ["aes128-sha1-modp1536", "aes256-sha256-modp1536"]
+        );
+        assert_eq!(DhGroup::try_from(5), Ok(DhGroup::Modp1536));
+        assert!(DhGroup::try_from(2).is_err());
         assert_eq!(serde_json::to_string(&DhGroup::Ecp521).unwrap(), "21");
     }
 

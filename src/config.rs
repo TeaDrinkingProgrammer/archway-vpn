@@ -8,8 +8,8 @@
 //! Every setting has a checked type (net.rs): a file with a bad value is reported and not loaded.
 
 use crate::net::{
-    ClientUid, Description, DhGroup, Encryption, Hash, Host, IfName, Ipv4Net, Keepalive, LocalId,
-    LoginTimeout, Mtu, Port, ProfileName, Proposal, Username,
+    ClientUid, Description, DhGroup, DnsName, DpdDelay, Encryption, Hash, Host, IfName, Ipv4Net,
+    Keepalive, LocalId, LoginTimeout, Mtu, Port, ProfileName, Proposal, RekeyTime, Username,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_IFNAME: &str = "archway0";
 
 /// Groups shown by the official client but not implemented here (rendered disabled).
-pub const DH_UNSUPPORTED: [u16; 8] = [1, 2, 5, 15, 16, 17, 18, 31];
+pub const DH_UNSUPPORTED: [u16; 7] = [1, 2, 15, 16, 17, 18, 31];
 
 /// What `Profile::problems` reports; the editor shows the same text in place.
 pub const NO_P1_PROPOSAL: &str = "Select at least one Phase 1 proposal.";
@@ -219,12 +219,24 @@ pub struct Ike {
     )]
     pub local_id: Option<LocalId>,
     pub natt_keepalive: Keepalive,
+    /// dead peer detection interval
+    pub dpd_delay: DpdDelay,
+    /// None: strongSwan's default (4 h)
+    pub rekey_time: Option<RekeyTime>,
+    /// false: send `mobike = no`
+    pub mobike: bool,
+    /// false: send `fragmentation = no`
+    pub fragmentation: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Esp {
     pub proposals: Vec<Proposal>,
+    /// PFS group for the CHILD_SA (none: no KE on rekey)
+    pub pfs_group: Option<DhGroup>,
+    /// CHILD_SA rekey interval; None: strongSwan's default (1 h)
+    pub rekey_time: Option<RekeyTime>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -237,6 +249,8 @@ pub struct Network {
     pub set_dns: bool,
     pub ifname: IfName,
     pub mtu: Mtu,
+    /// split DNS: route only these domains to the VPN; empty = all DNS queries (full tunnel)
+    pub dns_domains: Vec<DnsName>,
 }
 
 /// `custom_routes` is an array of networks. Files written before that hold one string separated by commas or
@@ -323,6 +337,10 @@ impl Default for Ike {
             dh_groups: vec![DhGroup::Ecp384],
             local_id: None,
             natt_keepalive: Keepalive::try_from(20).expect("in range"),
+            dpd_delay: DpdDelay::try_from(30).expect("in range"),
+            rekey_time: None,
+            mobike: true,
+            fragmentation: true,
         }
     }
 }
@@ -331,6 +349,8 @@ impl Default for Esp {
     fn default() -> Self {
         Self {
             proposals: default_proposals(),
+            pfs_group: None,
+            rekey_time: None,
         }
     }
 }
@@ -344,6 +364,7 @@ impl Default for Network {
             set_dns: true,
             ifname: DEFAULT_IFNAME.parse().expect("valid interface name"),
             mtu: Mtu::try_from(1400).expect("in range"),
+            dns_domains: Vec::new(),
         }
     }
 }
@@ -1350,6 +1371,46 @@ mod tests {
     }
 
     #[test]
+    fn new_tuning_fields_default_and_round_trip() {
+        // an old file without them loads with today's behaviour
+        let p = parse_profile("[ike]\nnatt_keepalive = 20\n").unwrap();
+        let fg = p.fortigate().unwrap();
+        assert_eq!(fg.ike, Ike::default());
+        assert_eq!(fg.esp.rekey_time, None);
+        assert!(fg.network.dns_domains.is_empty());
+        assert_eq!(fg.ike.dpd_delay.get(), 30);
+        assert!(fg.ike.mobike && fg.ike.fragmentation && fg.ike.rekey_time.is_none());
+
+        let s = "[ike]\ndpd_delay = 60\nrekey_time = 7200\nmobike = false\nfragmentation = false\n\n[esp]\nrekey_time = 1800\n\n[network]\ndns_domains = [\"corp.example\", \"Intra.Net.\"]\n";
+        let p = parse_profile(s).unwrap();
+        let fg = p.fortigate().unwrap();
+        assert_eq!(fg.ike.dpd_delay.get(), 60);
+        assert_eq!(fg.ike.rekey_time.map(|r| r.get()), Some(7200));
+        assert_eq!(fg.esp.rekey_time.map(|r| r.get()), Some(1800));
+        assert!(!fg.ike.mobike && !fg.ike.fragmentation);
+        let names: Vec<_> = fg.network.dns_domains.iter().map(|d| d.as_str()).collect();
+        assert_eq!(names, ["corp.example", "intra.net"]);
+        assert_eq!(
+            parse_profile(&sparse(&p)).unwrap().vpn,
+            p.vpn,
+            "Save and reload"
+        );
+    }
+
+    #[test]
+    fn new_tuning_fields_are_validated() {
+        for bad in [
+            "[ike]\ndpd_delay = 1\n",
+            "[ike]\nrekey_time = 10\n",
+            "[esp]\nrekey_time = 999999\n",
+            "[network]\ndns_domains = [\"a b\"]\n",
+            "[network]\ndns_domains = [\"~corp.example\"]\n",
+        ] {
+            assert!(parse_profile(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn old_profile_files_still_load() {
         // written by the version before typed settings: custom_routes was one string
         let s = "[ike]\nnatt_keepalive = 20\n\n[sso]\ntimeout = 300\n\n[network]\nroute_mode = \"Custom\"\ncustom_routes = \"10.0.0.0/8, 192.168.10.0/24\"\n";
@@ -1388,7 +1449,7 @@ mod tests {
             ),
             ("gateway = \"a b\"\n", "Expected a host name"),
             ("[ike]\nport = 0\n", "Port must be 1 to 65535."),
-            ("[ike]\ndh_groups = [5]\n", "DH group 5"),
+            ("[ike]\ndh_groups = [2]\n", "DH group 2"),
             ("[auth]\nusername = \"jané\"\n", "EAP-MSCHAPv2"),
             ("[network]\nmtu = 9000\n", "MTU must be 576 to 1500."),
         ] {

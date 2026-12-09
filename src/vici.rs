@@ -70,19 +70,22 @@ pub enum EventName {
     ControlLog,
     ListSa,
     IkeUpdown,
+    ChildUpdown,
 }
 
 impl EventName {
-    const ALL: [EventName; 3] = [
+    const ALL: [EventName; 4] = [
         EventName::ControlLog,
         EventName::ListSa,
         EventName::IkeUpdown,
+        EventName::ChildUpdown,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
             EventName::ControlLog => "control-log",
             EventName::ListSa => "list-sa",
             EventName::IkeUpdown => "ike-updown",
+            EventName::ChildUpdown => "child-updown",
         }
     }
 }
