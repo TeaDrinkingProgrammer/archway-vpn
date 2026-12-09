@@ -2,7 +2,9 @@
 //! IKE ports, no routes or addresses of its own (we do those on our xfrm interface), and a plugin allowlist.
 //! Secrets never go into the config file; they're loaded over VICI.
 
-use crate::net::{self, DhGroup, Host, IfName, Ipv4Net, LocalId, Port, Proposal, Secret};
+use crate::net::{
+    self, DhGroup, DpdDelay, Host, IfName, Ipv4Net, LocalId, Port, Proposal, RekeyTime, Secret,
+};
 use crate::netlink::IF_ID;
 use crate::protocol::ClientAuth;
 use crate::vici::{Cmd, Empty, EventName, Status, Vici};
@@ -283,9 +285,16 @@ pub struct ConnParams {
     pub ike_proposals: Vec1<Proposal>,
     pub dh_groups: Vec1<DhGroup>,
     pub esp_proposals: Vec1<Proposal>,
+    pub esp_pfs_group: Option<DhGroup>,
     pub local_id: Option<LocalId>,
     pub auth: ClientAuth,
     pub psk: Secret,
+    pub dpd_delay: DpdDelay,
+    /// None: strongSwan's default
+    pub ike_rekey_time: Option<RekeyTime>,
+    pub esp_rekey_time: Option<RekeyTime>,
+    pub mobike: bool,
+    pub fragmentation: bool,
 }
 
 #[derive(Serialize)]
@@ -306,6 +315,8 @@ struct AuthSection {
 
 #[derive(Serialize)]
 struct ChildSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rekey_time: Option<u32>,
     remote_ts: Vec<Ipv4Net>,
     esp_proposals: Vec<String>,
     if_id_in: String,
@@ -322,7 +333,14 @@ struct ConnSection {
     proposals: Vec<String>,
     keyingtries: u32,
     /// seconds
-    dpd_delay: u32,
+    dpd_delay: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rekey_time: Option<u32>,
+    /// only sent when off: yes is strongSwan's default
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mobike: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fragmentation: Option<&'static str>,
     local: AuthSection,
     remote: AuthSection,
     children: BTreeMap<String, ChildSection>,
@@ -343,8 +361,9 @@ pub fn conn_message(p: &ConnParams) -> BTreeMap<String, impl Serialize> {
         },
     };
     let child = ChildSection {
+        rekey_time: p.esp_rekey_time.map(RekeyTime::get),
         remote_ts: vec![Ipv4Net::ALL],
-        esp_proposals: net::esp_proposals(&p.esp_proposals),
+        esp_proposals: net::esp_proposals(&p.esp_proposals, p.esp_pfs_group),
         if_id_in: format!("{IF_ID:#x}"),
         if_id_out: format!("{IF_ID:#x}"),
     };
@@ -356,7 +375,10 @@ pub fn conn_message(p: &ConnParams) -> BTreeMap<String, impl Serialize> {
         vips: vec![Ipv4Addr::UNSPECIFIED],
         proposals: net::ike_proposals(&p.ike_proposals, &p.dh_groups),
         keyingtries: 1,
-        dpd_delay: 30,
+        dpd_delay: p.dpd_delay.get(),
+        rekey_time: p.ike_rekey_time.map(RekeyTime::get),
+        mobike: (!p.mobike).then_some(false),
+        fragmentation: (!p.fragmentation).then_some("no"),
         local,
         remote: AuthSection {
             auth: AuthMethod::Psk,
@@ -585,7 +607,7 @@ struct UpDown {
     up: bool,
 }
 
-/// An `ike-updown` event body that reports the SA going down (the `up` key is only present when it comes up).
+/// An `ike-updown` or `child-updown` event body that reports the SA going down (the `up` key is only present when it comes up).
 pub fn is_down(body: &[u8]) -> bool {
     serde_vici::from_slice::<UpDown>(body)
         .map(|u| !u.up)
@@ -661,12 +683,18 @@ mod tests {
             ike_proposals: vec1!["aes128-sha1".parse().unwrap()],
             dh_groups: vec1![DhGroup::Ecp384],
             esp_proposals: vec1!["aes128-sha1".parse().unwrap()],
+            esp_pfs_group: None,
             local_id: None,
             auth: ClientAuth::Eap {
                 identity: EapIdentity::Uid("0123456789ABCDEF0123456789ABCDEF".parse().unwrap()),
                 secret: Secret::new("token-secret".into()).unwrap(),
             },
             psk: Secret::new("psk-secret".into()).unwrap(),
+            dpd_delay: DpdDelay::try_from(30).unwrap(),
+            ike_rekey_time: None,
+            esp_rekey_time: None,
+            mobike: true,
+            fragmentation: true,
         }
     }
 
@@ -719,6 +747,42 @@ mod tests {
         );
         // without any resolvconf, the resolve plugin would rewrite this file instead: never /etc/resolv.conf
         assert!(c.contains("file = /run/archway-vpn/resolv.conf"), "{c}");
+    }
+
+    #[test]
+    fn conn_message_optional_keys() {
+        let kv = |k: &str, v: &str| {
+            let mut e = vec![3, k.len() as u8];
+            e.extend(k.as_bytes());
+            e.extend((v.len() as u16).to_be_bytes());
+            e.extend(v.as_bytes());
+            e
+        };
+        let msg = |p: &ConnParams| serde_vici::to_vec(&conn_message(p)).unwrap();
+        let has = |m: &[u8], n: Vec<u8>| m.windows(n.len()).any(|w| w == n.as_slice());
+        let m = msg(&params());
+        for k in ["rekey_time", "mobike", "fragmentation"] {
+            assert!(
+                !String::from_utf8_lossy(&m).contains(k),
+                "{k} must be omitted by default"
+            );
+        }
+        let mut p = params();
+        p.dpd_delay = DpdDelay::try_from(60).unwrap();
+        p.ike_rekey_time = Some(RekeyTime::try_from(7200).unwrap());
+        p.esp_rekey_time = Some(RekeyTime::try_from(1800).unwrap());
+        p.mobike = false;
+        p.fragmentation = false;
+        let m = msg(&p);
+        for (k, v) in [
+            ("dpd_delay", "60"),
+            ("rekey_time", "7200"),
+            ("rekey_time", "1800"),
+            ("mobike", "no"),
+            ("fragmentation", "no"),
+        ] {
+            assert!(has(&m, kv(k, v)), "{k} = {v} missing");
+        }
     }
 
     #[test]

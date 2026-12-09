@@ -2,7 +2,7 @@
 //! IP, routes, the IPv6 block and, in full tunnel, DNS routing. Every step records how to undo it.
 
 use crate::charon::Established;
-use crate::net::{IfName, Ipv4Net, Mtu};
+use crate::net::{DnsName, IfName, Ipv4Net, Mtu};
 use crate::netlink::{self, IfIndex};
 use crate::resolved;
 
@@ -13,6 +13,8 @@ pub struct TunnelOpts {
     pub routes: Option<Vec<Ipv4Net>>,
     pub block_ipv6: bool,
     pub set_dns: bool,
+    /// split DNS: route only these domains to the VPN (also without a full tunnel); empty = all, full tunnel only
+    pub dns_domains: Vec<DnsName>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,9 +86,9 @@ impl Tunnel {
             }
         }
         self.routes = routes;
-        if o.set_dns && self.full {
+        if o.set_dns && (self.full || !o.dns_domains.is_empty()) {
             // a DNS failure leaves a working tunnel: warn, don't fail
-            if let Err(e) = resolved::route_all_queries(self.index.get()) {
+            if let Err(e) = resolved::route_queries(self.index.get(), &o.dns_domains) {
                 log(format!(
                     "WARNING: DNS queries not routed through the VPN: {e}"
                 ));
@@ -131,6 +133,7 @@ mod tests {
             routes,
             block_ipv6: true,
             set_dns: false,
+            dns_domains: Vec::new(),
         }
     }
 

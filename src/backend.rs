@@ -191,12 +191,19 @@ pub fn build_request(
         })?,
         ike_proposals: proposals(&p.ike.proposals, "Phase 1")?,
         esp_proposals: proposals(&p.esp.proposals, "Phase 2")?,
+        esp_pfs_group: p.esp.pfs_group,
         natt_keepalive: p.ike.natt_keepalive,
+        dpd_delay: p.ike.dpd_delay,
+        ike_rekey_time: p.ike.rekey_time,
+        esp_rekey_time: p.esp.rekey_time,
+        mobike: p.ike.mobike,
+        fragmentation: p.ike.fragmentation,
         ifname: p.network.ifname.clone(),
         mtu: p.network.mtu,
         routes,
         block_ipv6: p.network.block_ipv6,
         set_dns: p.network.set_dns,
+        dns_domains: p.network.dns_domains.clone(),
         verbose: cfg.verbose,
     })
 }
@@ -505,9 +512,15 @@ fn session(r: &BackendRequest, child: &mut std::process::Child) -> Result<(), St
         ike_proposals: r.ike_proposals.clone(),
         dh_groups: r.dh_groups.clone(),
         esp_proposals: r.esp_proposals.clone(),
+        esp_pfs_group: r.esp_pfs_group,
         local_id: r.local_id.clone(),
         auth: r.auth.clone(),
         psk: r.psk.clone(),
+        dpd_delay: r.dpd_delay,
+        ike_rekey_time: r.ike_rekey_time,
+        esp_rekey_time: r.esp_rekey_time,
+        mobike: r.mobike,
+        fragmentation: r.fragmentation,
     };
     // the interface exists before IKE, so charon can hand the VPN's DNS servers to resolvconf for it
     let opts = TunnelOpts {
@@ -516,6 +529,7 @@ fn session(r: &BackendRequest, child: &mut std::process::Child) -> Result<(), St
         routes: r.routes.overrides(),
         block_ipv6: r.block_ipv6,
         set_dns: r.set_dns,
+        dns_domains: r.dns_domains.clone(),
     };
     let mut tun = Tunnel::create(&opts, &bdbg)?;
     let result = tunnel_session(&mut v, &mut tun, &params, &opts);
@@ -562,6 +576,8 @@ fn tunnel_session(
 
     // charon reports the SA going down (gateway delete, DPD timeout) as ike-updown
     v.register(EventName::IkeUpdown)?;
+    // the CHILD_SA can die (rekey failure, PFS mismatch) while the IKE SA stays up
+    v.register(EventName::ChildUpdown)?;
     privdrop::drop_to(privdrop::pkexec_uid()?)?;
     blog("running as your user now, keeping only the network-admin and kill capabilities".into());
     status(BackendEvent::Connected);
@@ -569,7 +585,9 @@ fn tunnel_session(
     let mut reason = "disconnect requested";
     while !STOP.load(Ordering::SeqCst) {
         match v.next_event(Duration::from_secs(1)) {
-            Ok(Some((EventName::IkeUpdown, body))) if charon::is_down(&body) => {
+            Ok(Some((EventName::IkeUpdown | EventName::ChildUpdown, body)))
+                if charon::is_down(&body) =>
+            {
                 reason = "the gateway ended the connection";
                 break;
             }

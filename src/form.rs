@@ -27,7 +27,10 @@ pub enum Field {
     SsoPort,
     IkePort,
     LocalId,
+    IkeRekey,
+    EspRekey,
     CustomRoutes,
+    DnsDomains,
     IfName,
     Uid,
 }
@@ -43,7 +46,10 @@ impl Field {
             Field::SsoPort => "SSO Port",
             Field::IkePort => "IKE UDP Port",
             Field::LocalId => "Local ID",
+            Field::IkeRekey => "IKE Rekey (s)",
+            Field::EspRekey => "ESP Rekey (s)",
             Field::CustomRoutes => "Custom routes",
+            Field::DnsDomains => "Split DNS domains",
             Field::IfName => "Interface Name",
             Field::Uid => "Client UID",
         }
@@ -60,6 +66,7 @@ impl Field {
             Field::Username => !f.sso.enabled && f.auth.mode == UserAuth::Eap,
             Field::SsoPort => f.sso.enabled,
             Field::CustomRoutes => f.network.route_mode == RouteMode::Custom,
+            Field::DnsDomains => f.network.set_dns,
             _ => true,
         }
     }

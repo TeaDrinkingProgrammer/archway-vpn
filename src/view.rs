@@ -3,7 +3,10 @@
 
 use crate::diag::{Diag, Fix};
 use crate::form::{self, DraftOwner, Drafts, Field, Look, WIDE};
-use crate::net::{DhGroup, Encryption, Hash, Ipv4Net, Keepalive, LoginTimeout, Mtu, Proposal};
+use crate::net::{
+    DhGroup, DnsName, DpdDelay, Encryption, Hash, Ipv4Net, Keepalive, LoginTimeout, Mtu, Proposal,
+    RekeyTime,
+};
 use crate::theme::{self, BannerKind, PillKind, Tone, icon};
 use crate::*;
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
@@ -20,7 +23,7 @@ const ACTION_ROOM: f32 = theme::ACTION_SIZE.x + 22.0 + 32.0;
 const MAX_PROPOSALS: usize = 4;
 /// Of the DH groups this client doesn't support, the first ones (1, 2, 5) are shown disabled, so a setup copied from
 /// FortiClient is recognisable; the rest would crowd the row.
-const DH_UNSUPPORTED_SHOWN: usize = 3;
+const DH_UNSUPPORTED_SHOWN: usize = 2;
 /// The narrowest a stat card can be: "255.255.255.255" in the 16 px mono font, a gap and the copy button.
 const STAT_MIN: f32 = 190.0;
 /// The gap between two fields side by side.
@@ -529,8 +532,8 @@ impl App {
     }
 
     pub(crate) fn main_view(&mut self, root: &mut Ui, problems: &[Problem]) {
-        let t = theme::tokens(root);
         let ctx = root.ctx().clone();
+        let t = theme::tokens(root);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.surface).inner_margin(Margin {
                 left: 24,
@@ -1622,8 +1625,9 @@ fn advanced_cards(ui: &mut Ui, drafts: &mut Drafts, owner: &DraftOwner, p: &mut 
         proposals_summary(&p.ike.proposals),
         if dh.is_empty() { "none" } else { &dh }
     );
-    let p1_marked =
-        p.ike.proposals.is_empty() || p.ike.dh_groups.is_empty() || has(drafts, &[Field::LocalId]);
+    let p1_marked = p.ike.proposals.is_empty()
+        || p.ike.dh_groups.is_empty()
+        || has(drafts, &[Field::LocalId, Field::IkeRekey]);
     theme::fold_card(ui, "Phase 1", &p1, p1_marked, |ui| {
         proposal_rows(ui, "p1", &mut p.ike.proposals);
         form::warning_slot(
@@ -1661,18 +1665,56 @@ fn advanced_cards(ui: &mut Ui, drafts: &mut Drafts, owner: &DraftOwner, p: &mut 
                 )
             });
         });
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = FIELD_GAP;
+            form::column(ui, 300.0, "Dead Peer Detection (s)", |ui| {
+                (
+                    ranged(
+                        ui,
+                        &mut p.ike.dpd_delay,
+                        DpdDelay::RANGE,
+                        "Dead peer detection",
+                    ),
+                    None,
+                )
+            });
+            rekey_field(
+                ui,
+                drafts,
+                key(Field::IkeRekey),
+                &mut p.ike.rekey_time,
+                "default: 4 h",
+            );
+        });
+        ui.checkbox(&mut p.ike.mobike, "MOBIKE").on_hover_text(
+            "Keeps the tunnel up when your network changes. Disable if the gateway drops the tunnel when it does.",
+        );
+        ui.checkbox(&mut p.ike.fragmentation, "IKE fragmentation")
+            .on_hover_text("Splits large IKE messages. Disable if the gateway doesn't support it.");
     });
 
     theme::fold_card(
         ui,
         "Phase 2",
-        &proposals_summary(&p.esp.proposals),
-        p.esp.proposals.is_empty(),
+        &match p.esp.pfs_group {
+            Some(g) => format!("{} · PFS {g}", proposals_summary(&p.esp.proposals)),
+            None => proposals_summary(&p.esp.proposals),
+        },
+        p.esp.proposals.is_empty() || has(drafts, &[Field::EspRekey]),
         |ui| {
             proposal_rows(ui, "p2", &mut p.esp.proposals);
             form::warning_slot(
                 ui,
                 p.esp.proposals.is_empty().then_some(config::NO_P2_PROPOSAL),
+            );
+            ui.label(theme::caption(ui, "PFS Group"));
+            pfs_radios(ui, &mut p.esp.pfs_group);
+            rekey_field(
+                ui,
+                drafts,
+                key(Field::EspRekey),
+                &mut p.esp.rekey_time,
+                "default: 1 h",
             );
         },
     );
@@ -1684,6 +1726,7 @@ fn advanced_cards(ui: &mut Ui, drafts: &mut Drafts, owner: &DraftOwner, p: &mut 
     };
     let custom = p.network.route_mode == RouteMode::Custom;
     let net_marked = has(drafts, &[Field::IfName])
+        || (p.network.set_dns && has(drafts, &[Field::DnsDomains]))
         || (custom && (p.network.custom_routes.is_empty() || has(drafts, &[Field::CustomRoutes])));
     theme::fold_card(
         ui,
@@ -1745,6 +1788,44 @@ fn advanced_cards(ui: &mut Ui, drafts: &mut Drafts, owner: &DraftOwner, p: &mut 
                 &mut p.network.set_dns,
                 "Use DNS servers from the VPN (systemd-resolved)",
             );
+            if p.network.set_dns {
+                ui.horizontal(|ui| {
+                    ui.add_space(26.0);
+                    form::column_help(
+                        ui,
+                        320.0,
+                        Field::DnsDomains.label(),
+                        "empty: all DNS through the VPN (full tunnel)",
+                        |ui| {
+                            let k = key(Field::DnsDomains);
+                            form::text_field(
+                                ui,
+                                drafts,
+                                k.clone(),
+                                &mut p.network.dns_domains,
+                                Look {
+                                    width: Some(320.0),
+                                    monospace: true,
+                                    ..Look::hint("corp.example, intra.example")
+                                },
+                                |v| {
+                                    v.iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                },
+                                |s| {
+                                    s.split(|c: char| c == ',' || c.is_whitespace())
+                                        .filter(|d| !d.is_empty())
+                                        .map(str::parse::<DnsName>)
+                                        .collect()
+                                },
+                            );
+                            ((), drafts.error(&k).map(str::to_owned))
+                        },
+                    );
+                });
+            }
             ui.checkbox(
                 &mut p.network.block_ipv6,
                 "Block IPv6 while all traffic goes through the VPN",
@@ -1822,6 +1903,8 @@ fn secret(
     theme::labelled(r, label)
 }
 
+const DH_WEAK: &str = "Weak group (MODP1536). Only enable if the gateway requires it.";
+
 /// The DH groups this client supports as checkboxes, kept sorted, after a few it doesn't (disabled).
 fn dh_checkboxes(ui: &mut Ui, groups: &mut Vec<DhGroup>) {
     ui.horizontal_wrapped(|ui| {
@@ -1832,13 +1915,34 @@ fn dh_checkboxes(ui: &mut Ui, groups: &mut Vec<DhGroup>) {
         }
         for g in DhGroup::ALL {
             let mut on = groups.contains(&g);
-            if ui.checkbox(&mut on, g.to_string()).changed() {
+            let r = ui.checkbox(&mut on, g.to_string());
+            if g == DhGroup::Modp1536 {
+                r.clone().on_hover_text(DH_WEAK);
+            }
+            if r.changed() {
                 if on {
                     groups.push(g);
                     groups.sort_by_key(|g| u16::from(*g));
                 } else {
                     groups.retain(|x| *x != g);
                 }
+            }
+        }
+    });
+}
+
+/// Pick-one PFS group for Phase 2 (None = no extra key exchange on rekey).
+fn pfs_radios(ui: &mut Ui, pfs: &mut Option<DhGroup>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.radio_value(pfs, None, "None")
+            .on_hover_text("No key exchange on Phase 2 rekey");
+        for g in DhGroup::ALL {
+            let r = ui.radio_value(pfs, Some(g), g.to_string());
+            if g == DhGroup::Modp1536 {
+                r.on_hover_text(format!("PFS adds a fresh key exchange on every Phase 2 rekey. Must match the gateway.\n{DH_WEAK}"));
+            } else {
+                r.on_hover_text("PFS adds a fresh key exchange on every Phase 2 rekey. Must match the gateway.");
             }
         }
     });
@@ -1924,13 +2028,12 @@ fn proposal_rows(ui: &mut Ui, id: &str, props: &mut Vec<Proposal>) {
 
 /// DragValue for a range-limited setting: the widget's range keeps the value valid. `label` names it for screen
 /// readers (the caption above it is a separate widget).
-fn ranged<T: Copy + Into<u16> + TryFrom<u16>>(
-    ui: &mut Ui,
-    value: &mut T,
-    range: std::ops::RangeInclusive<u16>,
-    label: &str,
-) {
-    let mut v: u16 = (*value).into();
+fn ranged<T, N>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<N>, label: &str)
+where
+    T: Copy + Into<N> + TryFrom<N>,
+    N: egui::emath::Numeric,
+{
+    let mut v: N = (*value).into();
     theme::labelled(
         ui.add_sized([120.0, 38.0], egui::DragValue::new(&mut v).range(range)),
         label,
@@ -1938,4 +2041,40 @@ fn ranged<T: Copy + Into<u16> + TryFrom<u16>>(
     if let Ok(t) = T::try_from(v) {
         *value = t;
     }
+}
+
+/// A rekey interval in seconds; an empty field is the strongSwan default.
+fn rekey_field(
+    ui: &mut Ui,
+    drafts: &mut Drafts,
+    k: form::DraftKey,
+    value: &mut Option<RekeyTime>,
+    default: &'static str,
+) {
+    form::column(ui, 180.0, k.1.label(), |ui| {
+        form::text_field(
+            ui,
+            drafts,
+            k.clone(),
+            value,
+            Look {
+                width: Some(180.0),
+                monospace: true,
+                ..Look::hint(default)
+            },
+            |v| v.map(|t| t.get().to_string()).unwrap_or_default(),
+            |s| match s.trim() {
+                "" => Ok(None),
+                t => t
+                    .parse::<u32>()
+                    .map_err(|_| {
+                        let r = RekeyTime::RANGE;
+                        format!("The rekey time must be {} to {}.", r.start(), r.end())
+                    })
+                    .and_then(RekeyTime::try_from)
+                    .map(Some),
+            },
+        );
+        ((), drafts.error(&k).map(str::to_owned))
+    });
 }
