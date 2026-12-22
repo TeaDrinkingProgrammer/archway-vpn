@@ -1622,9 +1622,18 @@ fn advanced_cards(ui: &mut Ui, drafts: &mut Drafts, owner: &DraftOwner, p: &mut 
         proposals_summary(&p.ike.proposals),
         if dh.is_empty() { "none" } else { &dh }
     );
-    let p1_marked =
-        p.ike.proposals.is_empty() || p.ike.dh_groups.is_empty() || has(drafts, &[Field::LocalId]);
+    let p1_marked = p.ike.proposals.is_empty()
+        || p.ike.dh_groups.is_empty()
+        || has(drafts, &[Field::LocalId, Field::IkeLifetime]);
     theme::fold_card(ui, "Phase 1", &p1, p1_marked, |ui| {
+        form::parsed_opt_field(
+            ui,
+            300.0,
+            drafts,
+            key(Field::IkeLifetime),
+            &mut p.ike.lifetime,
+            Look::hint("strongSwan default"),
+        );
         proposal_rows(ui, "p1", &mut p.ike.proposals);
         form::warning_slot(
             ui,
@@ -1667,8 +1676,27 @@ fn advanced_cards(ui: &mut Ui, drafts: &mut Drafts, owner: &DraftOwner, p: &mut 
         ui,
         "Phase 2",
         &proposals_summary(&p.esp.proposals),
-        p.esp.proposals.is_empty(),
+        p.esp.proposals.is_empty()
+            || (p.esp.pfs && p.esp.dh_groups.is_empty())
+            || has(drafts, &[Field::EspLifetime]),
         |ui| {
+            form::parsed_opt_field(
+                ui,
+                300.0,
+                drafts,
+                key(Field::EspLifetime),
+                &mut p.esp.lifetime,
+                Look::hint("strongSwan default"),
+            );
+            ui.checkbox(&mut p.esp.pfs, "Perfect Forward Secrecy (PFS)");
+            if p.esp.pfs {
+                ui.label(theme::caption(ui, "Phase 2 DH Group"));
+                dh_checkboxes(ui, &mut p.esp.dh_groups);
+                form::warning_slot(
+                    ui,
+                    p.esp.dh_groups.is_empty().then_some(config::NO_PFS_GROUP),
+                );
+            }
             proposal_rows(ui, "p2", &mut p.esp.proposals);
             form::warning_slot(
                 ui,
