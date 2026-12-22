@@ -8,8 +8,8 @@
 //! Every setting has a checked type (net.rs): a file with a bad value is reported and not loaded.
 
 use crate::net::{
-    ClientUid, Description, DhGroup, Encryption, Hash, Host, IfName, Ipv4Net, Keepalive, LocalId,
-    LoginTimeout, Mtu, Port, ProfileName, Proposal, Username,
+    ClientUid, Description, DhGroup, Encryption, Hash, Host, IfName, Ipv4Net, Keepalive, Lifetime,
+    LocalId, LoginTimeout, Mtu, Port, ProfileName, Proposal, Username,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -21,11 +21,12 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_IFNAME: &str = "archway0";
 
 /// Groups shown by the official client but not implemented here (rendered disabled).
-pub const DH_UNSUPPORTED: [u16; 8] = [1, 2, 5, 15, 16, 17, 18, 31];
+pub const DH_UNSUPPORTED: [u16; 7] = [1, 2, 5, 15, 16, 17, 31];
 
 /// What `Profile::problems` reports; the editor shows the same text in place.
 pub const NO_P1_PROPOSAL: &str = "Select at least one Phase 1 proposal.";
 pub const NO_DH_GROUP: &str = "Select at least one DH group.";
+pub const NO_PFS_GROUP: &str = "Select at least one Phase 2 DH group when PFS is enabled.";
 pub const NO_P2_PROPOSAL: &str = "Select at least one Phase 2 proposal.";
 pub const NO_ROUTES: &str = "Enter at least one network, or choose another routing option.";
 
@@ -210,6 +211,8 @@ pub struct Auth {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Ike {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
     pub port: Port,
     pub proposals: Vec<Proposal>,
     pub dh_groups: Vec<DhGroup>,
@@ -224,6 +227,10 @@ pub struct Ike {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Esp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
+    pub pfs: bool,
+    pub dh_groups: Vec<DhGroup>,
     pub proposals: Vec<Proposal>,
 }
 
@@ -318,6 +325,7 @@ impl Default for Auth {
 impl Default for Ike {
     fn default() -> Self {
         Self {
+            lifetime: None,
             port: Port::new(500).expect("nonzero"),
             proposals: default_proposals(),
             dh_groups: vec![DhGroup::Ecp384],
@@ -330,6 +338,9 @@ impl Default for Ike {
 impl Default for Esp {
     fn default() -> Self {
         Self {
+            lifetime: None,
+            pfs: false,
+            dh_groups: Vec::new(),
             proposals: default_proposals(),
         }
     }
@@ -423,6 +434,9 @@ impl FortiGate {
         }
         if self.ike.dh_groups.is_empty() {
             v.push(NO_DH_GROUP);
+        }
+        if self.esp.pfs && self.esp.dh_groups.is_empty() {
+            v.push(NO_PFS_GROUP);
         }
         if self.esp.proposals.is_empty() {
             v.push(NO_P2_PROPOSAL);
@@ -982,7 +996,33 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Temp config + state dirs, removed on drop.
+    #[test]
+    fn pfs_and_lifetimes_round_trip_and_old_profiles_keep_defaults() {
+        let mut p = profile("Example");
+        p.fg().ike.dh_groups = vec![DhGroup::Modp8192];
+        p.fg().ike.lifetime = Some(Lifetime::try_from(86400).unwrap());
+        p.fg().esp.lifetime = Some(Lifetime::try_from(43200).unwrap());
+        p.fg().esp.pfs = true;
+        assert!(p.problems().contains(&NO_PFS_GROUP));
+        p.fg().esp.dh_groups = vec![DhGroup::Ecp384];
+        assert!(p.problems().is_empty());
+        let text = sparse(&p);
+        let back = parse_profile(&text).unwrap();
+        assert_eq!(back.vpn, p.vpn);
+        assert!(text.contains("dh_groups = [18]"));
+        let old = parse_profile("[ike]\ndh_groups = [20]\n[esp]\nproposals = [\"aes128-sha1\"]\n")
+            .unwrap();
+        let old = old.fortigate().unwrap();
+        assert!(!old.esp.pfs);
+        assert!(old.esp.dh_groups.is_empty());
+        assert!(old.ike.lifetime.is_none() && old.esp.lifetime.is_none());
+        for section in ["ike", "esp"] {
+            for value in ["0", "59", "-1", "1.5", "2147483648"] {
+                assert!(parse_profile(&format!("[{section}]\nlifetime = {value}\n")).is_err());
+            }
+        }
+    }
+
     #[test]
     fn sso_users_report_a_changed_account() {
         let t = Tmp::new();

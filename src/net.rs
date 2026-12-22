@@ -293,11 +293,60 @@ pub enum Hash {
     Sha512,
 }
 
-/// Diffie-Hellman groups we offer (MODP2048, ECP256/384/521).
+/// Hard SA lifetime in seconds. A minimum of 60 leaves a nonzero rekey margin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct Lifetime(u32);
+
+impl Lifetime {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+    pub fn margin(self) -> u32 {
+        self.0 / 10
+    }
+    pub fn rekey(self) -> u32 {
+        self.0 - self.margin()
+    }
+}
+
+impl TryFrom<u32> for Lifetime {
+    type Error = String;
+    fn try_from(value: u32) -> Result<Self, String> {
+        if (60..=i32::MAX as u32).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err("Lifetime must be 60 to 2147483647 seconds.".into())
+        }
+    }
+}
+impl From<Lifetime> for u32 {
+    fn from(value: Lifetime) -> u32 {
+        value.0
+    }
+}
+impl FromStr for Lifetime {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, String> {
+        value
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Lifetime must be a whole number of seconds.".to_string())?
+            .try_into()
+    }
+}
+impl fmt::Display for Lifetime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Diffie-Hellman groups we offer (MODP2048/8192, ECP256/384/521).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub enum DhGroup {
     Modp2048,
+    Modp8192,
     Ecp256,
     Ecp384,
     Ecp521,
@@ -309,7 +358,7 @@ impl TryFrom<u16> for DhGroup {
         DhGroup::ALL
             .into_iter()
             .find(|d| u16::from(*d) == g)
-            .ok_or_else(|| format!("DH group {g} is not supported. Use 14, 19, 20 or 21."))
+            .ok_or_else(|| format!("DH group {g} is not supported. Use 14, 18, 19, 20 or 21."))
     }
 }
 
@@ -317,6 +366,7 @@ impl From<DhGroup> for u16 {
     fn from(g: DhGroup) -> u16 {
         match g {
             DhGroup::Modp2048 => 14,
+            DhGroup::Modp8192 => 18,
             DhGroup::Ecp256 => 19,
             DhGroup::Ecp384 => 20,
             DhGroup::Ecp521 => 21,
@@ -349,10 +399,17 @@ impl Hash {
 
 impl DhGroup {
     /// In group-number order, as the UI shows them.
-    pub const ALL: [DhGroup; 4] = [Self::Modp2048, Self::Ecp256, Self::Ecp384, Self::Ecp521];
+    pub const ALL: [DhGroup; 5] = [
+        Self::Modp2048,
+        Self::Modp8192,
+        Self::Ecp256,
+        Self::Ecp384,
+        Self::Ecp521,
+    ];
     fn swan(self) -> &'static str {
         match self {
             Self::Modp2048 => "modp2048",
+            Self::Modp8192 => "modp8192",
             Self::Ecp256 => "ecp256",
             Self::Ecp384 => "ecp384",
             Self::Ecp521 => "ecp521",
@@ -445,26 +502,38 @@ impl fmt::Display for Proposal {
 /// strongSwan IKE proposals: one per Phase 1 proposal, each with all DH groups, strongest first (the first one goes
 /// in the KE payload).
 pub fn ike_proposals(props: &Vec1<Proposal>, groups: &Vec1<DhGroup>) -> Vec<String> {
-    let order = [
-        DhGroup::Ecp384,
-        DhGroup::Ecp521,
-        DhGroup::Ecp256,
-        DhGroup::Modp2048,
-    ];
-    let g: Vec<&str> = order
-        .iter()
-        .filter(|x| groups.contains(x))
-        .map(|x| x.swan())
-        .collect();
+    let groups = dh_keywords(groups);
     props
         .iter()
-        .map(|p| format!("{p}-{}", g.join("-")))
+        .map(|p| format!("{p}-prf{}-{groups}", p.hash.swan()))
         .collect()
 }
 
-/// strongSwan ESP proposals: one per Phase 2 proposal.
-pub fn esp_proposals(props: &Vec1<Proposal>) -> Vec<String> {
-    props.iter().map(ToString::to_string).collect()
+/// Keep the existing group preference for profiles that offer multiple groups.
+fn dh_keywords(groups: &Vec1<DhGroup>) -> String {
+    [
+        DhGroup::Ecp384,
+        DhGroup::Ecp521,
+        DhGroup::Ecp256,
+        DhGroup::Modp8192,
+        DhGroup::Modp2048,
+    ]
+    .iter()
+    .filter(|g| groups.contains(g))
+    .map(|g| g.swan())
+    .collect::<Vec<_>>()
+    .join("-")
+}
+
+/// ESP has no PRF transform. With PFS enabled, every proposal requires a selected group.
+pub fn esp_proposals(props: &Vec1<Proposal>, groups: Option<&Vec1<DhGroup>>) -> Vec<String> {
+    match groups {
+        Some(groups) => {
+            let groups = dh_keywords(groups);
+            props.iter().map(|p| format!("{p}-{groups}")).collect()
+        }
+        None => props.iter().map(ToString::to_string).collect(),
+    }
 }
 
 /// The FortiClient installation UID: 32 hex characters, sent with the SSO login and used as the EAP identity, so it
@@ -905,6 +974,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modp8192_and_pfs_proposals() {
+        let group = DhGroup::try_from(18).unwrap();
+        assert_eq!(group, DhGroup::Modp8192);
+        assert_eq!(serde_json::to_string(&group).unwrap(), "18");
+        assert_eq!(serde_json::from_str::<DhGroup>("18").unwrap(), group);
+        let props = vec1::vec1![
+            "aes128-sha256".parse().unwrap(),
+            "aes256-sha256".parse().unwrap()
+        ];
+        assert_eq!(
+            ike_proposals(&props, &vec1::vec1![group]),
+            [
+                "aes128-sha256-prfsha256-modp8192",
+                "aes256-sha256-prfsha256-modp8192"
+            ]
+        );
+        assert_eq!(
+            esp_proposals(&props, Some(&vec1::vec1![DhGroup::Ecp384])),
+            ["aes128-sha256-ecp384", "aes256-sha256-ecp384"]
+        );
+        assert_eq!(
+            esp_proposals(&props, None),
+            ["aes128-sha256", "aes256-sha256"]
+        );
+    }
+
+    #[test]
+    fn lifetime_validation_and_margins() {
+        for value in [0, 1, 59, i32::MAX as u32 + 1, u32::MAX] {
+            assert!(Lifetime::try_from(value).is_err());
+            assert!(serde_json::from_str::<Lifetime>(&value.to_string()).is_err());
+        }
+        for value in [60, 43200, 86400, i32::MAX as u32] {
+            let life = Lifetime::try_from(value).unwrap();
+            assert_eq!(life.rekey() + life.margin(), value);
+            assert!(life.rekey() > life.margin());
+            assert_eq!(life.to_string().parse::<Lifetime>().unwrap(), life);
+        }
+        for text in ["-1", "1.5", "86400s", "4294967296"] {
+            assert!(text.parse::<Lifetime>().is_err());
+        }
+    }
+
+    #[test]
     fn ifname_accepts_normal_names_only() {
         for ok in ["archway0", "vpn_1", "a", "wg-office", "abcdefghijklmno"] {
             assert!(ok.parse::<IfName>().is_ok(), "{ok}");
@@ -1095,7 +1208,7 @@ mod tests {
             "MD5".parse::<Hash>().unwrap_err(),
             "Unsupported hash \"MD5\"."
         );
-        assert_eq!(DhGroup::ALL.map(u16::from), [14, 19, 20, 21]);
+        assert_eq!(DhGroup::ALL.map(u16::from), [14, 18, 19, 20, 21]);
         assert_eq!(DhGroup::Ecp521.to_string(), "21");
     }
 
@@ -1212,11 +1325,11 @@ mod tests {
         assert_eq!(
             ike_proposals(&p, &g),
             [
-                "aes128-sha1-ecp384-modp2048",
-                "aes256-sha256-ecp384-modp2048"
+                "aes128-sha1-prfsha1-ecp384-modp2048",
+                "aes256-sha256-prfsha256-ecp384-modp2048"
             ]
         );
-        assert_eq!(esp_proposals(&p), ["aes128-sha1", "aes256-sha256"]);
+        assert_eq!(esp_proposals(&p, None), ["aes128-sha1", "aes256-sha256"]);
         assert!(DhGroup::try_from(5).is_err());
         assert_eq!(serde_json::to_string(&DhGroup::Ecp521).unwrap(), "21");
     }

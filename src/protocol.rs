@@ -4,8 +4,8 @@
 //! before anything runs as root.
 
 use crate::net::{
-    ClientUid, DhGroup, Host, IfName, Ipv4Net, Keepalive, LocalId, Mtu, Port, Proposal, Secret,
-    Username,
+    ClientUid, DhGroup, Host, IfName, Ipv4Net, Keepalive, Lifetime, LocalId, Mtu, Port, Proposal,
+    Secret, Username,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -73,6 +73,12 @@ pub struct BackendRequest {
     pub dh_groups: Vec1<DhGroup>,
     pub ike_proposals: Vec1<Proposal>,
     pub esp_proposals: Vec1<Proposal>,
+    #[serde(default)]
+    pub esp_dh_groups: Option<Vec1<DhGroup>>,
+    #[serde(default)]
+    pub ike_lifetime: Option<Lifetime>,
+    #[serde(default)]
+    pub esp_lifetime: Option<Lifetime>,
     pub natt_keepalive: Keepalive,
     pub ifname: IfName,
     pub mtu: Mtu,
@@ -146,6 +152,9 @@ mod tests {
                 identity: EapIdentity::Uid("0123456789ABCDEF0123456789ABCDEF".parse().unwrap()),
                 secret: Secret::new("token-secret".into()).unwrap(),
             },
+            esp_dh_groups: None,
+            ike_lifetime: None,
+            esp_lifetime: None,
             local_id: None,
             dh_groups: vec1![DhGroup::Ecp384],
             ike_proposals: vec1!["aes128-sha1".parse().unwrap()],
@@ -157,6 +166,28 @@ mod tests {
             block_ipv6: true,
             set_dns: true,
             verbose: false,
+        }
+    }
+
+    #[test]
+    fn new_request_fields_are_optional_but_invalid_values_fail_closed() {
+        let mut value = serde_json::to_value(request()).unwrap();
+        for key in ["esp_dh_groups", "ike_lifetime", "esp_lifetime"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            serde_json::from_value::<BackendRequest>(value.clone()).unwrap(),
+            request()
+        );
+        for (key, bad) in [
+            ("esp_dh_groups", json!([])),
+            ("esp_dh_groups", json!([5])),
+            ("ike_lifetime", json!(0)),
+            ("esp_lifetime", json!(2147483648u64)),
+        ] {
+            let mut bad_value = value.clone();
+            bad_value[key] = bad;
+            assert!(serde_json::from_value::<BackendRequest>(bad_value).is_err());
         }
     }
 

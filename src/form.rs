@@ -27,6 +27,8 @@ pub enum Field {
     SsoPort,
     IkePort,
     LocalId,
+    IkeLifetime,
+    EspLifetime,
     CustomRoutes,
     IfName,
     Uid,
@@ -42,6 +44,8 @@ impl Field {
             Field::Username => "Username",
             Field::SsoPort => "SSO Port",
             Field::IkePort => "IKE UDP Port",
+            Field::IkeLifetime => "Phase 1 hard lifetime (s)",
+            Field::EspLifetime => "Phase 2 hard lifetime (s)",
             Field::LocalId => "Local ID",
             Field::CustomRoutes => "Custom routes",
             Field::IfName => "Interface Name",
@@ -54,7 +58,14 @@ impl Field {
     /// the mode uses the field.
     pub fn in_use(self, p: &Profile) -> bool {
         let Some(f) = p.fortigate() else {
-            return !matches!(self, Field::Username | Field::SsoPort | Field::CustomRoutes);
+            return !matches!(
+                self,
+                Field::Username
+                    | Field::SsoPort
+                    | Field::CustomRoutes
+                    | Field::IkeLifetime
+                    | Field::EspLifetime
+            );
         };
         match self {
             Field::Username => !f.sso.enabled && f.auth.mode == UserAuth::Eap,

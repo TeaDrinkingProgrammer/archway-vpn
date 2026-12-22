@@ -2,7 +2,7 @@
 //! IKE ports, no routes or addresses of its own (we do those on our xfrm interface), and a plugin allowlist.
 //! Secrets never go into the config file; they're loaded over VICI.
 
-use crate::net::{self, DhGroup, Host, IfName, Ipv4Net, LocalId, Port, Proposal, Secret};
+use crate::net::{self, DhGroup, Host, IfName, Ipv4Net, Lifetime, LocalId, Port, Proposal, Secret};
 use crate::netlink::IF_ID;
 use crate::protocol::ClientAuth;
 use crate::vici::{Cmd, Empty, EventName, Status, Vici};
@@ -283,6 +283,9 @@ pub struct ConnParams {
     pub ike_proposals: Vec1<Proposal>,
     pub dh_groups: Vec1<DhGroup>,
     pub esp_proposals: Vec1<Proposal>,
+    pub esp_dh_groups: Option<Vec1<DhGroup>>,
+    pub ike_lifetime: Option<Lifetime>,
+    pub esp_lifetime: Option<Lifetime>,
     pub local_id: Option<LocalId>,
     pub auth: ClientAuth,
     pub psk: Secret,
@@ -306,6 +309,12 @@ struct AuthSection {
 
 #[derive(Serialize)]
 struct ChildSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    life_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rekey_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rand_time: Option<u32>,
     remote_ts: Vec<Ipv4Net>,
     esp_proposals: Vec<String>,
     if_id_in: String,
@@ -314,6 +323,14 @@ struct ChildSection {
 
 #[derive(Serialize)]
 struct ConnSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rekey_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    over_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rand_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reauth_time: Option<u32>,
     version: u8,
     remote_addrs: Vec<Host>,
     remote_port: Port,
@@ -343,12 +360,21 @@ pub fn conn_message(p: &ConnParams) -> BTreeMap<String, impl Serialize> {
         },
     };
     let child = ChildSection {
+        life_time: p.esp_lifetime.map(Lifetime::get),
+        rekey_time: p.esp_lifetime.map(Lifetime::rekey),
+        rand_time: p.esp_lifetime.map(Lifetime::margin),
         remote_ts: vec![Ipv4Net::ALL],
-        esp_proposals: net::esp_proposals(&p.esp_proposals),
+        esp_proposals: net::esp_proposals(&p.esp_proposals, p.esp_dh_groups.as_ref()),
         if_id_in: format!("{IF_ID:#x}"),
         if_id_out: format!("{IF_ID:#x}"),
     };
+    // IKE hard expiry = rekey_time + over_time. Rekeying does not repeat SAML
+    // authentication; retain the default of no locally scheduled reauthentication.
     let conn = ConnSection {
+        rekey_time: p.ike_lifetime.map(Lifetime::rekey),
+        over_time: p.ike_lifetime.map(Lifetime::margin),
+        rand_time: p.ike_lifetime.map(Lifetime::margin),
+        reauth_time: p.ike_lifetime.map(|_| 0),
         version: 2,
         remote_addrs: vec![p.gateway.clone()],
         remote_port: p.ike_port,
@@ -661,6 +687,9 @@ mod tests {
             ike_proposals: vec1!["aes128-sha1".parse().unwrap()],
             dh_groups: vec1![DhGroup::Ecp384],
             esp_proposals: vec1!["aes128-sha1".parse().unwrap()],
+            esp_dh_groups: None,
+            ike_lifetime: None,
+            esp_lifetime: None,
             local_id: None,
             auth: ClientAuth::Eap {
                 identity: EapIdentity::Uid("0123456789ABCDEF0123456789ABCDEF".parse().unwrap()),
@@ -668,6 +697,100 @@ mod tests {
             },
             psk: Secret::new("psk-secret".into()).unwrap(),
         }
+    }
+
+    fn target_params() -> ConnParams {
+        let mut p = params();
+        p.ike_proposals = vec1::vec1![
+            "aes128-sha256".parse().unwrap(),
+            "aes256-sha256".parse().unwrap()
+        ];
+        p.esp_proposals = p.ike_proposals.clone();
+        p.dh_groups = vec1::vec1![DhGroup::Modp8192];
+        p.esp_dh_groups = Some(vec1::vec1![DhGroup::Ecp384]);
+        p.ike_lifetime = Some(Lifetime::try_from(86400).unwrap());
+        p.esp_lifetime = Some(Lifetime::try_from(43200).unwrap());
+        p.local_id = Some("Windows".parse().unwrap());
+        p
+    }
+
+    #[test]
+    fn target_vici_settings_and_legacy_defaults() {
+        let value = serde_json::to_value(conn_message(&target_params())).unwrap();
+        let conn = &value[CONN];
+        assert_eq!(
+            conn["proposals"],
+            serde_json::json!([
+                "aes128-sha256-prfsha256-modp8192",
+                "aes256-sha256-prfsha256-modp8192"
+            ])
+        );
+        for (key, expected) in [
+            ("rekey_time", 77760),
+            ("over_time", 8640),
+            ("rand_time", 8640),
+            ("reauth_time", 0),
+            ("dpd_delay", 30),
+        ] {
+            assert_eq!(conn[key], expected);
+        }
+        let child = &conn["children"][CONN];
+        assert_eq!(
+            child["esp_proposals"],
+            serde_json::json!(["aes128-sha256-ecp384", "aes256-sha256-ecp384"])
+        );
+        for (key, expected) in [
+            ("life_time", 43200),
+            ("rekey_time", 38880),
+            ("rand_time", 4320),
+        ] {
+            assert_eq!(child[key], expected);
+        }
+        let old = serde_json::to_value(conn_message(&params())).unwrap();
+        assert!(old[CONN].get("rekey_time").is_none());
+        assert!(old[CONN].get("reauth_time").is_none());
+        assert!(old[CONN]["children"][CONN].get("life_time").is_none());
+        // Exercise the actual VICI serializer, not only JSON.
+        let wire = serde_vici::to_vec(&conn_message(&target_params())).unwrap();
+        for (key, value) in [
+            ("rekey_time", "77760"),
+            ("over_time", "8640"),
+            ("rand_time", "8640"),
+            ("reauth_time", "0"),
+            ("life_time", "43200"),
+            ("rekey_time", "38880"),
+            ("rand_time", "4320"),
+        ] {
+            let mut element = vec![3, key.len() as u8];
+            element.extend(key.as_bytes());
+            element.extend((value.len() as u16).to_be_bytes());
+            element.extend(value.as_bytes());
+            assert!(
+                wire.windows(element.len()).any(|part| part == element),
+                "missing VICI {key}={value}"
+            );
+        }
+    }
+
+    /// Run only inside the isolated namespace documented in docs/ipsec-settings.md.
+    #[test]
+    #[ignore = "requires an isolated strongSwan daemon; never use the host daemon"]
+    fn isolated_strongswan_load_target() {
+        assert_eq!(std::env::var("ARCHWAY_ISOLATED_TEST").as_deref(), Ok("1"));
+        let mut v = Vici::connect(Path::new("/run/archway-vpn/charon.vici")).unwrap();
+        check_plugins(&mut v, false).unwrap();
+        let params = target_params();
+        let message = conn_message(&params);
+        let status: crate::vici::Status = v
+            .request(
+                Cmd::LoadConn,
+                &message,
+                Duration::from_secs(5),
+                &mut |_, _| {},
+            )
+            .unwrap();
+        status.check("load isolated test connection").unwrap();
+        println!("{}", serde_json::to_string_pretty(&message).unwrap());
     }
 
     #[test]
@@ -733,7 +856,7 @@ mod tests {
             "0x5a17",
             "eap_id",
             "0123456789ABCDEF0123456789ABCDEF",
-            "aes128-sha1-ecp384",
+            "aes128-sha1-prfsha1-ecp384",
         ] {
             assert!(s.contains(want), "missing {want:?}");
         }

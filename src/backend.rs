@@ -191,6 +191,11 @@ pub fn build_request(
         })?,
         ike_proposals: proposals(&p.ike.proposals, "Phase 1")?,
         esp_proposals: proposals(&p.esp.proposals, "Phase 2")?,
+        esp_dh_groups: if p.esp.pfs {
+            Some(Vec1::try_from_vec(p.esp.dh_groups.clone()).map_err(|_| crate::config::NO_PFS_GROUP.to_string())?)
+        } else { None },
+        ike_lifetime: p.ike.lifetime,
+        esp_lifetime: p.esp.lifetime,
         natt_keepalive: p.ike.natt_keepalive,
         ifname: p.network.ifname.clone(),
         mtu: p.network.mtu,
@@ -505,6 +510,9 @@ fn session(r: &BackendRequest, child: &mut std::process::Child) -> Result<(), St
         ike_proposals: r.ike_proposals.clone(),
         dh_groups: r.dh_groups.clone(),
         esp_proposals: r.esp_proposals.clone(),
+        esp_dh_groups: r.esp_dh_groups.clone(),
+        ike_lifetime: r.ike_lifetime,
+        esp_lifetime: r.esp_lifetime,
         local_id: r.local_id.clone(),
         auth: r.auth.clone(),
         psk: r.psk.clone(),
@@ -600,6 +608,23 @@ mod tests {
     }
 
     #[test]
+    fn phase_two_and_lifetimes_reach_backend_without_fallback() {
+        let (cfg, mut p) = profile();
+        p.fg().esp.pfs = true;
+        assert!(build_request(&cfg, &p.psk, p.fortigate().unwrap(), ClientAuth::PskOnly).is_err());
+        p.fg().esp.dh_groups = vec![crate::net::DhGroup::Ecp384];
+        p.fg().ike.lifetime = Some(crate::net::Lifetime::try_from(86400).unwrap());
+        p.fg().esp.lifetime = Some(crate::net::Lifetime::try_from(43200).unwrap());
+        let r = build_request(&cfg, &p.psk, p.fortigate().unwrap(), ClientAuth::PskOnly).unwrap();
+        assert_eq!(
+            r.esp_dh_groups.unwrap().as_slice(),
+            &[crate::net::DhGroup::Ecp384]
+        );
+        assert_eq!(r.ike_lifetime.unwrap().get(), 86400);
+        assert_eq!(r.esp_lifetime.unwrap().get(), 43200);
+    }
+
+    #[test]
     fn missing_value_help_names_the_fields_as_labelled() {
         use crate::diag::{Diag, Fix};
         let (cfg, mut p) = profile();
@@ -653,7 +678,10 @@ mod tests {
         );
         assert_eq!(
             crate::net::ike_proposals(&r.ike_proposals, &r.dh_groups),
-            ["aes128-sha1-ecp384", "aes256-sha256-ecp384"]
+            [
+                "aes128-sha1-prfsha1-ecp384",
+                "aes256-sha256-prfsha256-ecp384"
+            ]
         );
         assert_eq!(r.routes, Routes::Gateway);
     }
